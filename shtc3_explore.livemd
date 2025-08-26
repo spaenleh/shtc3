@@ -1,0 +1,326 @@
+# SHTC3 sensor
+
+```elixir
+import Bitwise
+```
+
+## References
+
+Bellow you can find useful resources for the SHTC3 board:
+
+🛒 [Product page for the SHTC3 dev board from Adafruit](https://www.adafruit.com/product/4636)
+
+🧭 [Adafruit documentation for SHTC3 dev board](https://learn.adafruit.com/adafruit-sensirion-shtc3-temperature-humidity-sensor)
+
+📄 [Sensirion Datasheet for SHTC3 chip](https://eu.mouser.com/datasheet/2/682/seri_s_a0003561073_1-2291167.pdf)
+
+[Arduino Driver Code for SHTC3 (GitHub)](https://github.com/adafruit/Adafruit_SHTC3)
+
+We will be interacting with the board using [Elixir](https://elixir-lang.org/) on Nerves Livebook. But if you are reading these lines on Livebook you already know that.
+
+## Prerequisites
+
+A few prerequisites:
+
+* a Nerves device running Livebook with the current livebook open
+* a SHTC3 dev board connected to your device's I2C port ([I2C pins on RPI3](https://pinout.xyz/pinout/i2c), for other devices see manufacturer instructions)
+
+You should conenct the SHTC3 board to your device. Once the green onboard LED lights up we are ready to go!
+
+## Detecting i2c devices
+
+We are going to use the [Circuits.I2C]() Hex package that is included in Nerves livebook to connect to our sensor.
+
+```elixir
+alias Circuits.I2C
+```
+
+We start by getting the I2C bus names that are available. The following code should return a non-empty array.
+
+```elixir
+I2C.bus_names()
+```
+
+We will use the `i2c-1` bus. We use `Circuits.I2C.open/1` to get a reference to the bus.
+
+```elixir
+{:ok, ref} = I2C.open("i2c-1")
+```
+
+We can now detect devices on our bus. The sensor should be at address `0x70`. We can use `Circuits.I2C.device_present?/2` to asses whether the sensor is presnt at the expected address.
+
+```elixir
+address = 0x70
+I2C.device_present?(ref, address)
+```
+
+## Communicating with the sensor
+
+With our `ref` to the bus and our sensor address we can now send commands and read values.
+
+Next we defining a few constants for communication and integrity checking.
+
+<!-- livebook:{"break_markdown":true} -->
+
+A few commands we will need:
+
+Waking up the sensor: `0x3517`
+
+Sleep the sensor: `0xb098`
+
+Read the ID of the sensor `0xefc8`
+
+```elixir
+defmodule SHTC3 do
+
+  # Address of the sensor on the bus
+  @address 0x70
+  
+  # Command constants
+  # They need to be written as a list of bytes
+  @wakeup_cmd <<0x35, 0x17>>
+  @sleep_cmd <<0xb0, 0x98>>
+  @readid_cmd <<0xef, 0xc8>>
+
+  # Define the expected ID pattern and the id mask
+  @expected_id 0b0000_1000_0000_0111 # we care about the xxxx 1xxx xx00 0111 pattern
+  @id_mask 0x83F
+  
+  def wakeup(bus) do
+    :ok = Circuits.I2C.write(bus, @address, @wakeup_cmd)
+    Process.sleep(1)
+  end
+
+  def sleep(bus) do
+    Circuits.I2C.write(bus, @address, @sleep_cmd)
+  end
+
+  def checkId?(bus) do
+    {:ok, id} = readId(bus)
+    
+    # Check the Id matches the expected_id
+    if (id &&& @id_mask) == @expected_id do
+      IO.puts("Id of device matches expected ID")
+      true
+    else
+      IO.puts("Id does not match expected Id of device, check that we are talking to the right sensor")
+      false
+    end
+  end
+
+  defp readId(bus) do
+    # Send the Read ID command
+    :ok = Circuits.I2C.write(bus, @address, @readid_cmd)
+    
+    # Read 3 bytes: ID_MSB, ID_LSB, CRC
+    case Circuits.I2C.read(bus, @address, 3) do
+      {:ok, <<id_msb, id_lsb, _crc>>} ->
+        
+        id = (id_msb <<< 8) + id_lsb
+        {:ok, id}
+    
+      {:error, reason} -> sleep(bus)
+        {:error, reason}
+  end
+end
+  
+end
+```
+
+We check that the device we are communicaitng with is indeed a Sensirion SHTC3 temperature and humidty sensor. For this we can send the `read_id` command (`0xEFC8`) and read 16bits (2 bytes) and one byte of CRC. The id returned should match the pattern `xxxx 1xxx xx00 0111` where x marks undefined bits.
+
+<!-- livebook:{"break_markdown":true} -->
+
+We can check the returned id as correct by making a bitwise AND with the mask which will put all places we do not care to `0` keeping only the places we care. We then check it agains the expected id. They should match.
+
+<!-- livebook:{"break_markdown":true} -->
+
+To get the sensor Id we need to:
+
+1. Wake up the sensor by sending the `0x3517` command
+2. Send the "read ID" command (`0xefc8`)
+3. Read 3 bytes from the device (2 for the ID, 1 for the CRC) response from the device
+4. Check the ID we read agains the expected ID using the mask
+
+```elixir
+
+# 1. Wake up the sensor
+SHTC3.wakeup(ref)
+
+# 2 & 3 & 4. Send the Read ID command, read the result and check it matches the expected ID
+SHTC3.checkId?(ref)
+```
+
+This is nice as we can already communicate with the sensor.
+In the next section we will implement a full driver that will expose a light high level API that we can use to interact with a SHTC3 sensor.
+
+## Implementing a driver to interact with the sensor
+
+We will implement a driver that provides a simple high level API to interact with the SHTC3 sensor.
+We will use the concept of `GenServer` in Elixir to hold on to the i2c bus. Our API will abstract away the complexity of the communication so it is easy to get mesurements from our sensor.
+
+```elixir
+defmodule SHTC3Sensor do
+  use GenServer
+
+  @shtc3_default_addr 0x70
+  @shtc3_softreset <<0x80, 0x5D>>
+  @shtc3_sleep <<0xB0, 0x98>>
+  @shtc3_wakeup <<0x35, 0x17>>
+  @shtc3_readid <<0xEF, 0xC8>>
+  @shtc3_normal_meas_tfirst <<0x78, 0x66>>
+  @shtc3_lowpow_meas_tfirst <<0x60, 0x9C>>
+
+  # Public API
+
+  def start_link(bus_name \\ "i2c-1", address \\ @shtc3_default_addr) do
+    GenServer.start_link(__MODULE__, {bus_name, address}, name: __MODULE__)
+  end
+
+  def read do
+    GenServer.call(__MODULE__, :read)
+  end
+
+  def reset do
+    GenServer.call(__MODULE__, :reset)
+  end
+
+  def sleep(sleepmode) do
+    GenServer.call(__MODULE__, {:sleep, sleepmode})
+  end
+
+  def low_power_mode(enable) do
+    GenServer.call(__MODULE__, {:low_power_mode, enable})
+  end
+
+  # GenServer Callbacks
+
+  def init({bus_name, address}) do
+    {:ok, ref} = Circuits.I2C.open(bus_name)
+    # Read and check ID
+    id = read_id(ref, address)
+    if (id && (id &&& 0x083F) == 0x807) do
+      {:ok, %{i2c_ref: ref, address: address, low_power: false}}
+    else
+      {:stop, :invalid_sensor_id}
+    end
+  end
+
+  def handle_call(:read, _from, state) do
+    case read_measurement(state) do
+      {:ok, temp, hum} -> {:reply, {:ok, temp, hum}, state}
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  def handle_call(:reset, _from, state) do
+    :ok = write_command(state, @shtc3_softreset)
+    Process.sleep(1)
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:sleep, sleepmode}, _from, state) do
+    :ok = write_command(state, if(sleepmode, do: @shtc3_sleep, else: @shtc3_wakeup))
+    if !sleepmode, do: Process.sleep(1)
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:low_power_mode, enable}, _from, state) do
+    {:reply, :ok, %{state | low_power: enable}}
+  end
+
+  def terminate(_reason, %{i2c_ref: ref}) do
+    Circuits.I2C.close(ref)
+    :ok
+  end
+
+  # Internal helpers
+
+  defp write_command(%{i2c_ref: ref, address: addr}, cmd) do
+    case Circuits.I2C.write(ref, addr, cmd) do
+      :ok -> :ok
+      err -> err
+    end
+  end
+
+  defp read_command(%{i2c_ref: ref, address: addr}, cmd, nbytes) do
+    case Circuits.I2C.write_read(ref, addr, cmd, nbytes) do
+      {:ok, result} -> {:ok, result}
+      err -> err
+    end
+  end
+
+  defp read_id(ref, addr) do
+    case Circuits.I2C.write_read(ref, addr, @shtc3_readid, 3) do
+      {:ok, <<msb, lsb, _crc>>} -> (msb <<< 8) ||| lsb
+      _ -> nil
+    end
+  end
+
+  defp read_measurement(%{i2c_ref: ref, address: addr, low_power: lp}) do
+    # Wake up
+    :ok = write_command(%{i2c_ref: ref, address: addr}, @shtc3_wakeup)
+    Process.sleep(1)
+    # Start measurement
+    meas_cmd = if lp, do: @shtc3_lowpow_meas_tfirst, else: @shtc3_normal_meas_tfirst
+    :ok = write_command(%{i2c_ref: ref, address: addr}, meas_cmd)
+    Process.sleep(if lp, do: 1, else: 13)
+    # Read 6 bytes
+    case Circuits.I2C.read(ref, addr, 6) do
+      {:ok, <<t_msb, t_lsb, t_crc, h_msb, h_lsb, h_crc>>} ->
+        if crc8(<<t_msb, t_lsb>>, 2) == t_crc and crc8(<<h_msb, h_lsb>>, 2) == h_crc do
+          temp_raw = (t_msb <<< 8) ||| t_lsb
+          hum_raw = (h_msb <<< 8) ||| h_lsb
+          # Convert as per datasheet
+          temp = ((4375 * temp_raw) >>> 14) - 4500
+          hum = (625 * hum_raw) >>> 12
+          {:ok, temp / 100.0, hum / 100.0}
+        else
+          {:error, :crc}
+        end
+      _ -> {:error, :read_failed}
+    end
+  end
+
+  # CRC-8 as per SHTC3 datasheet
+  defp crc8(data, len) do
+    polynomial = 0x31
+    crc = 0xFF
+    for byte <- :binary.bin_to_list(data), reduce: crc do
+      acc ->
+        acc = acc ^^^ byte
+        Enum.reduce(1..8, acc, fn _, acc2 ->
+          if (acc2 &&& 0x80) != 0, do: ((acc2 <<< 1) ^^^ polynomial) &&& 0xFF, else: (acc2 <<< 1) &&& 0xFF
+        end)
+    end
+  end
+end
+
+
+```
+
+```elixir
+SHTC3Sensor.start_link()
+SHTC3Sensor.read()
+```
+
+```elixir
+{:ok, datetime} = DateTime.now("Europe/Zurich")
+{:ok, temperature, humidity} = SHTC3Sensor.read()
+IO.puts(Calendar.strftime(datetime, "%Y-%m-%d %H:%M:%S"))
+IO.inspect(temperature, label: "Temperature")
+IO.inspect(humidity, label: "Humidity")
+```
+
+```elixir
+Kino.animate(3_000, fn _event -> 
+  {:ok, datetime} = DateTime.now("Europe/Zurich")
+  {:ok, temperature, humidity} = SHTC3Sensor.read()
+  Kino.Markdown.new("""
+  #{Calendar.strftime(datetime, "%Y-%m-%d %H:%M:%S")}\n
+  Temperature: `#{temperature}`\n
+  Humidity: `#{humidity}`\n
+  """
+  )
+end)
+```
